@@ -30,7 +30,18 @@ from PySide6.QtWidgets import (
 )
 
 from ui.theme import Theme
-from categorizer.excel_processor import derive_output_path, process_file
+from categorizer.category_index import get_default_index
+from categorizer.excel_processor import (
+    GEMINI_BATCH_SIZE,
+    derive_output_path,
+    discover_columns_and_start_row,
+    extract_row_context,
+    is_valid_product_row,
+    process_file,
+    resolve_template_columns,
+    select_product_sheet,
+    write_cells_surgically,
+)
 from categorizer import settings as app_settings
 
 
@@ -116,57 +127,54 @@ class BrowserCategorizerWorker(QThread):
     def run(self) -> None:
         try:
             import openpyxl
-            from openpyxl.styles.numbers import FORMAT_TEXT
             from categorizer.browser_scraper import run_browser_session
-            from categorizer.lookup import KEYWORD_RULES, MANUAL_FALLBACK_TEXT
-            import re
+            from categorizer.gemini_classifier import classify_products_enriched, get_last_error
+            from categorizer.lookup import MANUAL_FALLBACK_TEXT, match_local_only
 
             self.signals.status.emit("Öffne Excel-Datei…")
-            wb = openpyxl.load_workbook(self.in_file)
-            sheet_name = (
-                "Produktcheckliste"
-                if "Produktcheckliste" in wb.sheetnames
-                else wb.sheetnames[0]
-            )
+            wb = openpyxl.load_workbook(self.in_file, data_only=True)
+            sheet_name = select_product_sheet(wb)
             ws = wb[sheet_name]
 
-            col_map: dict[str, int] = {}
-            for col_idx in range(1, ws.max_column + 1):
-                val = ws.cell(row=1, column=col_idx).value
-                if val:
-                    col_map[str(val).strip()] = col_idx
+            col_map, data_start_row = discover_columns_and_start_row(ws)
+            cols = resolve_template_columns(ws, col_map, data_start_row)
+            parent_col = int(cols["parent_col"] or 2)
+            name_col = int(cols["name_col"] or 37)
+            headline_col = cols["headline_col"]
+            typedesc_col = cols["typedesc_col"]
 
-            parent_col = col_map.get("Parent", 4)
-            name_col   = col_map.get("Name", 37)
-            start_row  = 8
-            max_row    = ws.max_row
+            valid_rows = [
+                r
+                for r in range(data_start_row, ws.max_row + 1)
+                if is_valid_product_row(ws, r, name_col, parent_col)
+            ]
 
-            # Collect rows that need categorization
-            to_process: list[tuple[int, str]] = []
-            for r in range(start_row, max_row + 1):
+            updates_by_row: dict[int, tuple[int, str]] = {}
+            to_process: list[tuple[int, str, str]] = []
+
+            for r in valid_rows:
+                if self._stop:
+                    break
                 name_val = str(ws.cell(row=r, column=name_col).value or "").strip()
-                parent_val = ws.cell(row=r, column=parent_col).value
-                if name_val and not (parent_val and str(parent_val).strip()):
-                    # Try keyword rules first (no browser needed)
-                    lower_name = name_val.lower()
-                    matched_kw = False
-                    for pattern, cid, cname in KEYWORD_RULES:
-                        if re.search(pattern, lower_name):
-                            cid_str = cid.zfill(7)
-                            cell = ws.cell(row=r, column=parent_col)
-                            cell.number_format = FORMAT_TEXT
-                            cell.value = cid_str
-                            self.cache[name_val] = cid_str
-                            self.signals.result.emit(r, name_val, cid_str, cname)
-                            matched_kw = True
-                            break
-                    if not matched_kw:
-                        to_process.append((r, name_val))
+                parent_val = str(ws.cell(row=r, column=parent_col).value or "").strip()
+                if parent_val and parent_val != MANUAL_FALLBACK_TEXT:
+                    continue
 
-            # Save keyword results
-            wb.save(self.out_file)
+                extra_context = extract_row_context(ws, r, headline_col, typedesc_col)
+                cid, cname, _ = match_local_only(
+                    name_val, extra_context=extra_context, cache=self.cache
+                )
+                if cid:
+                    cid_str = str(cid).zfill(7)
+                    updates_by_row[r] = (parent_col, cid_str)
+                    self.signals.result.emit(r, name_val, cid_str, cname)
+                else:
+                    to_process.append((r, name_val, extra_context))
 
-            if not to_process:
+            wb.close()
+
+            if not to_process or self._stop:
+                write_cells_surgically(self.in_file, self.out_file, sheet_name, updates_by_row)
                 self.signals.finished.emit()
                 return
 
@@ -175,10 +183,11 @@ class BrowserCategorizerWorker(QThread):
 
             def on_result(row_num, name, cat_id, cat_name):
                 results_map[row_num] = (cat_id, cat_name)
-                self.signals.result.emit(row_num, name, cat_id, cat_name)
+                if cat_id:
+                    self.signals.result.emit(row_num, name, cat_id, cat_name)
 
             run_browser_session(
-                products=to_process,
+                products=[(r, name) for r, name, _ in to_process],
                 on_result=on_result,
                 on_status=lambda s: self.signals.status.emit(s),
                 stop_flag=lambda: self._stop,
@@ -186,42 +195,69 @@ class BrowserCategorizerWorker(QThread):
 
             # Gemini fallback for anything still unresolved
             unresolved = [
-                (row_num, name)
-                for (row_num, name) in to_process
-                if results_map.get(row_num, (None, None))[0] is None
+                {"row": r, "name": name, "context": ctx}
+                for (r, name, ctx) in to_process
+                if results_map.get(r, (None, None))[0] is None
             ]
-            if unresolved and self.gemini_api_key:
-                self.signals.status.emit(f"Gemini AI: {len(unresolved)} Produkte werden klassifiziert…")
-                try:
-                    from categorizer.gemini_classifier import classify_products
-                    ai_results = classify_products(unresolved, self.gemini_api_key)
-                    for item in ai_results:
-                        cid = item.get("category_id")
-                        cname = item.get("category_name", "")
-                        confidence = item.get("confidence", "medium")
-                        row_num = item.get("row", 0)
-                        name = item.get("name", "")
-                        if cid and confidence != "low" and str(cid).isdigit():
-                            cid_str = str(cid).zfill(7)
-                            results_map[row_num] = (cid_str, f"🤖 {cname}")
-                            self.signals.result.emit(row_num, name, cid_str, f"🤖 {cname}")
-                except Exception as e:
-                    self.signals.status.emit(f"Gemini Fehler: {e}")
+            if unresolved and self.gemini_api_key and not self._stop:
+                configured_model = app_settings.get(
+                    "gemini_model", app_settings.ACTIVE_DEFAULT_MODEL
+                )
+                self.signals.status.emit(
+                    f"Gemini AI: {len(unresolved)} Produkte werden klassifiziert…"
+                )
+                for start_i in range(0, len(unresolved), GEMINI_BATCH_SIZE):
+                    if self._stop:
+                        break
+                    batch = unresolved[start_i : start_i + GEMINI_BATCH_SIZE]
+                    try:
+                        ai_results = classify_products_enriched(
+                            batch,
+                            api_key=self.gemini_api_key,
+                            model=configured_model,
+                        )
+                        for item in ai_results:
+                            cid = item.get("category_id")
+                            cname = item.get("category_name", "")
+                            confidence = item.get("confidence", "medium")
+                            raw_row = item.get("row")
+                            name = item.get("name", "")
+                            if raw_row is None:
+                                continue
+                            try:
+                                row_num = int(raw_row)
+                            except (TypeError, ValueError):
+                                continue
+                            cid_str = str(cid).strip() if cid else ""
+                            if (
+                                confidence != "low"
+                                and cid_str.isdigit()
+                                and 5 <= len(cid_str) <= 7
+                            ):
+                                padded = cid_str.zfill(7)
+                                results_map[row_num] = (padded, f"🤖 {cname}")
+                                self.signals.result.emit(
+                                    row_num, name, padded, f"🤖 {cname}"
+                                )
+                    except Exception as exc:
+                        err = get_last_error() or str(exc)
+                        self.signals.status.emit(f"Gemini Fehler: {err}")
+                        break
 
-            # Write all browser+AI results to Excel
-            for r in range(start_row, max_row + 1):
-                if r in results_map:
-                    cat_id, cat_name = results_map[r]
-                    cell = ws.cell(row=r, column=parent_col)
-                    cell.number_format = FORMAT_TEXT
-                    if cat_id:
-                        cell.value = str(cat_id).zfill(7)
-                        if str(ws.cell(row=r, column=name_col).value or "").strip():
-                            self.cache[str(ws.cell(row=r, column=name_col).value).strip()] = str(cat_id).zfill(7)
-                    else:
-                        cell.value = MANUAL_FALLBACK_TEXT
+            # Emit final manual entries and prepare surgical XML updates
+            for r, name, _ in to_process:
+                if r not in results_map and self._stop:
+                    continue
+                cat_id, _ = results_map.get(r, (None, None))
+                if cat_id:
+                    padded = str(cat_id).zfill(7)
+                    updates_by_row[r] = (parent_col, padded)
+                    self.cache[name] = padded
+                else:
+                    updates_by_row[r] = (parent_col, MANUAL_FALLBACK_TEXT)
+                    self.signals.result.emit(r, name, None, None)
 
-            wb.save(self.out_file)
+            write_cells_surgically(self.in_file, self.out_file, sheet_name, updates_by_row)
             self.signals.finished.emit()
 
         except Exception as exc:
@@ -495,6 +531,30 @@ class MainWindow(QMainWindow):
         )
         self._use_browser_cb.stateChanged.connect(self._on_settings_changed)
         layout.addWidget(self._use_browser_cb)
+        layout.addSpacing(16)
+
+        # ── Category XML index section ──
+        xml_section = QLabel("KATALOG-INDEX")
+        xml_section.setObjectName("SidebarSection")
+        layout.addWidget(xml_section)
+        layout.addSpacing(6)
+
+        self._xml_status_lbl = QLabel("Standard-Referenz")
+        self._xml_status_lbl.setObjectName("AppSubtitle")
+        self._xml_status_lbl.setWordWrap(True)
+        layout.addWidget(self._xml_status_lbl)
+        layout.addSpacing(4)
+
+        self._xml_pick_btn = QPushButton("📄 categories.xml wählen")
+        self._xml_pick_btn.setObjectName("NavItem")
+        self._xml_pick_btn.setFlat(True)
+        self._xml_pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._xml_pick_btn.setToolTip(
+            "Conrad Kategorie-XML (STEP / BMEcat) auswählen.\n"
+            "Wird alternativ automatisch aus dem Projektordner geladen."
+        )
+        self._xml_pick_btn.clicked.connect(self._pick_category_xml)
+        layout.addWidget(self._xml_pick_btn)
         layout.addSpacing(8)
 
         layout.addStretch()
@@ -662,6 +722,42 @@ class MainWindow(QMainWindow):
         self._use_gemini_cb.setChecked(s.get("use_gemini", False))
         self._use_browser_cb.setChecked(s.get("use_browser", False))
         self._update_mode_badge()
+        self._refresh_xml_status()
+
+    def _refresh_xml_status(self, force_reload: bool = False) -> None:
+        idx = get_default_index(force_reload=force_reload)
+        if idx.is_xml_loaded:
+            self._xml_status_lbl.setText(
+                f"XML: {idx.source_label} ({len(idx.entries)} Kat.)"
+            )
+        else:
+            self._xml_status_lbl.setText(
+                f"Referenz-Katalog ({len(idx.entries)} Kat.)"
+            )
+
+    def _pick_category_xml(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Conrad categories.xml auswählen",
+            "",
+            "XML-Dateien (*.xml);;Alle Dateien (*)",
+        )
+        if not path:
+            return
+        self._settings["category_xml_path"] = path
+        app_settings.save(self._settings)
+        self._refresh_xml_status(force_reload=True)
+        idx = get_default_index()
+        if idx.is_xml_loaded:
+            self._status_lbl.setText(
+                f"Kategorie-XML geladen: {idx.source_label} ({len(idx.entries)} Kategorien)"
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "XML nicht lesbar",
+                "In der gewählten XML-Datei wurden keine gültigen Conrad EFEU-Kategorien gefunden.",
+            )
 
     def _on_settings_changed(self) -> None:
         self._settings["gemini_api_key"] = self._api_key_edit.text()
@@ -731,13 +827,15 @@ class MainWindow(QMainWindow):
         self._open_file_btn.setEnabled(False)
         self._open_folder_btn.setEnabled(False)
 
-        api_key    = self._api_key_edit.text().strip()
+        api_key = self._api_key_edit.text().strip()
+        use_gemini = self._use_gemini_cb.isChecked()
         use_browser = self._use_browser_cb.isChecked()
+        effective_api_key = api_key if use_gemini else ""
 
         if use_browser:
-            self._start_browser_mode(api_key)
+            self._start_browser_mode(effective_api_key)
         else:
-            self._start_keyword_mode(api_key)
+            self._start_keyword_mode(effective_api_key)
 
     def _start_keyword_mode(self, api_key: str) -> None:
         self._worker = CategorizerWorker(

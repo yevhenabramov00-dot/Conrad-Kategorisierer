@@ -1,148 +1,260 @@
 """
 categorizer/gemini_classifier.py
 ---------------------------------
-Gemini API integration for semantic category classification.
-Takes a product name and classifies it into Conrad's 7-digit EFEU category
-using the Gemini generative AI model.
+Resilient Gemini API client for Conrad 7-digit EFEU classification.
 
-No browser required. Uses the product name directly.
+Fixes over previous implementation:
+1. Migrates retired `gemini-2.0-flash` (shut down June 2026) to `gemini-3.8-flash`
+   with automatic fallback to `gemini-3.5-flash-lite`.
+2. Uses OS native SSL certificates (`truststore`) or `certifi` so HTTPS works
+   on macOS, PyInstaller executables, and corporate Windows proxies.
+3. Enforces strict JSON via Gemini's native `responseSchema`.
+4. Supports high-speed batch classification (20 products per call) and dynamically
+   injects Top-20 candidate categories from `category_index.py` (Conrad XML).
+5. Surfaces clear diagnostic errors via `get_last_error()` instead of swallowing
+   exceptions silently.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import urllib.request
+import ssl
+import time
 import urllib.error
+import urllib.request
 
-GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-DEFAULT_MODEL = "gemini-2.0-flash"
+from categorizer.category_index import get_default_index
+from categorizer.settings import ACTIVE_DEFAULT_MODEL, normalize_model_name
 
-# ---------------------------------------------------------------------------
-# Prompt templates
-# ---------------------------------------------------------------------------
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_MODEL = ACTIVE_DEFAULT_MODEL
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 
-SYSTEM_PROMPT = """Du bist ein Experte für Conrad.de Produktkategorien.
-Conrad.de verwendet ein hierarchisches Kategoriensystem mit 7-stelligen numerischen IDs (z.B. 1517028, 2700480, 1512020, 1801015).
+_LAST_API_ERROR: str = ""
+_WORKING_MODEL_CACHE: dict[str, str] = {}
 
-Deine Aufgabe: Für jeden gegebenen Produktnamen (auf Deutsch) ordne das Produkt der passendsten Conrad EFEU-Kategorie zu.
-WICHTIG: Höchste Genauigkeit hat oberste Priorität! Wenn du unsicher bist, setze confidence auf "low" (dann wird es als "Manuell pflegen" markiert).
 
-Regeln:
-- Antworte NUR mit einem JSON-Array pro Anfrage.
-- Gib die 7-stellige Kategorie-ID als String mit führenden Nullen zurück (z.B. "0601139").
-- Fokussiere dich auf den Produkttyp / die Funktion (Substantiv), NICHT auf die Marke.
-- Achte auf Zubehör: Ein Smartphone ist 1801015, aber eine Handytasche ist 1807030, und Panzerglas ist 1806235.
+def get_last_error() -> str:
+    """Return the most recent Gemini API error message for UI diagnostics."""
+    return _LAST_API_ERROR
 
-Verifizierte Conrad EFEU Kategorie-Referenz:
-── Smartphones & Mobilfunk ──
-- 1801015 = Smartphones (Samsung Galaxy, iPhone, etc.)
-- 1807030 = Smartphone-Hüllen / Handytaschen (Daily Protect, Lederhüllen)
-- 1806235 = Displayschutzglas / Panzerglas (Clear Protect)
-- 1801050 = Senioren-Mobiltelefone / Großtastenhandys
-- 2110050 = Tischladestationen für Telefone
-- 0410105 = Ladekabel / Magnetkabel für Telefone
 
-── Festnetz & Telekommunikation ──
-- 1018010 = Senioren-Telefone / 4G-Telefone (Swissvoice Xtra)
-- 1002014 = Schnurgebundene Festnetztelefone (Alcatel T06/T26/T56)
+def _set_last_error(msg: str) -> None:
+    global _LAST_API_ERROR
+    _LAST_API_ERROR = msg
 
-── Haushalt & Reinigung ──
-- 0601139 = Staubsaugerbeutel (EcoPor, Swirl, AirSpace)
-- 6904040 = Staubsauger-Filter & Zubehör (Abluftfilter, Deo-Perlen)
-- 2205419 = Staubsaugerdüsen (Bürstdüse, Fugendüse, Hartbodendüse)
-- 6904010 = Akku-Staubsauger / Kabellose Handstaubsauger
-- 0601121 = Fusselentferner / Fusselrasierer
 
-── Küche & Kochen ──
-- 0602004 = Küchenmesser, Kochmesser & Schleifsteine (Samura)
-- 6902073 = Mikrowellen (Solo, Inverter, mit Grill)
-- 0601146 = Heißluftfritteusen (Airfryer)
-- 0601151 = Mixer, Standmixer & Stabmixer
-- 0601147 = Kaffeemaschinen
-- 0601174 = Kontaktgrills & Multigrills
-- 0601178 = Waffeleisen / Doppelwaffeleisen
-- 0601142 = Allesschneider
-- 0601171 = Eismaschinen / Slush Maker
-- 0601148 = Induktionskochplatten / Einzelkochplatten
+def _build_ssl_context() -> ssl.SSLContext:
+    """
+    Create an SSL context compatible with corporate proxies (Windows/macOS trust
+    stores via `truststore`) and standalone Python/PyInstaller (`certifi`).
+    """
+    try:
+        import truststore  # type: ignore[import-not-found]
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        pass
 
-── Körperpflege & Gesundheit ──
-- 0605046 = Elektrische Zahnbürsten (Oral-B, Sonicare)
-- 0605042 = Rasierer, Trimmer & Bodygroomer (Braun)
-- 0605053 = Haarglätter / Glätteisen
-- 0813060 = Lockenstäbe
-- 0601015 = Heizkissen & Wärmedecken (Beurer)
-- 0601116 = Massagegeräte & Massagepistolen
-- 0601117 = Inhalatoren & Vernebler
+    try:
+        import certifi  # type: ignore[import-not-found]
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
 
-── Uhren & Wecker ──
-- 0819010 = Wecker, Radiowecker & Lichtwecker (Eurotime)
-- 0819016 = Wanduhren & Funkwanduhren
+    return ssl.create_default_context()
 
-── Bastelbedarf & Plotter ──
-- 0405004 = Schneideplotter (Siser Juliet, Romeo)
-- 1209024 = Plotterfolien, Bügelfolien & Textiltransferfolien
-- 2801160 = Schneidematten (Cutting Mats)
-- 0402051 = Sublimationsstifte & Marker
 
-── PC Hardware & Gaming ──
-- 0414010 = PC-Gehäuse / Midi-Tower (Thermaltake)
-- 0415153 = PC-Wasserkühlung / AIO CPU-Kühler
-- 0413017 = Gaming Monitore (OLED)
-- 0409020 = Gaming-Lenkräder & Pedale
+SYSTEM_PROMPT = """Du bist ein Senior-Katalogmanager für Conrad Electronic (Conrad.de).
+Conrad verwendet 7-stellige numerische EFEU-Kategorie-IDs mit führenden Nullen (z.B. "0414010", "0415153", "1801015", "0601139").
 
-── Handwerkzeuge & KFZ-Werkzeuge ──
-- 1517028 = Flachrundzangen / Telefonzangen
-- 2700480 = Werkstatt-Auftragstaschen / Dokumententaschen
-- 1512020 = Bit-Sets / Wechselbit-Sätze
-- 1506057 = Werkzeug-Akkus (18V, Li-Ion)
-- 0502019 = Ladegeräte & Ladepads
-- 0312024 = Drehmomentschlüssel & Reparatursätze
-- 1517983 = Druckluft-Schlagschrauber
-- 1515110 = Offene Ringschlüssel mit Gelenk
-- 1502030 = Steckschlüssel & Schraubenschlüssel-Sätze
-- 1502010 = Zangen (allgemein)
-- 1502021 = Winkelstiftschlüssel / Torx-Schlüssel
-- 0312023 = Radmutternschlüssel / LKW-Radmutternschlüssel
-- 0312020 = Reifen & Radwerkzeuge
-- 1504060 = Werkstatteinrichtung (Liegen, Rollbretter)
-- 0312068 = Reifenmontagepaste
-- 0312070 = KFZ-Diagnose & Lecksuche
-- 0312026 = KFZ-Motorwerkzeuge (Riemenscheiben, Kupplungen)
-- 0812022 = Bremsen & KFZ-Elektrik
-- 1202204 = Achs- & Antriebswellenwerkzeuge
-- 2201010 = Arbeitsschutzbrillen
-- 1506051 = Stufenbohrer
-- 1516040 = Hämmer & Schlagwerkzeuge
-- 1510020 = Winkelmesser
-- 1517032 = Ersatzklingen
-- 0312040 = Arbeitsleuchten & Taschenlampen
-- 3300200 = Feuerzeuge
-- 0312027 = KFZ-Spezialwerkzeuge (Stanzen, Dorne)
-- 0203110 = Zapfenschlüssel / Zahnradwerkzeuge
-- 1900146 = Musterartikel / Testprodukte
+Deine Aufgabe:
+Ordne jedes Produkt der präzisesten 7-stelligen Conrad EFEU-Blattkategorie (Leaf Category) zu.
+
+Wichtige Regeln:
+1. Fokussiere dich auf den tatsächlichen Produkttyp (Substantiv / Funktion), NICHT auf den Markennamen.
+2. Unterscheide Hauptprodukt vs. Zubehör strikt (z.B. Smartphone = 1801015, Handyhülle = 1807030, Schutzglas = 1806235; PC-Gehäuse = 0414010, PC-Gehäuselüfter = 0415151, AIO-Wasserkühlung = 0415153, PC-Netzteil = 0414020).
+3. Wenn zu einem Produkt "Kandidaten-Kategorien (aus Conrad-Katalog)" angegeben sind, wähle `category_id` bevorzugt aus diesen verifizierten IDs.
+4. Erfinde NIEMALS eine Fantasie-Nummer! Wenn keine verifizierte 7-stellige Conrad EFEU-ID sicher passt, setze `category_id` auf null und `confidence` auf "low".
 """
 
-USER_PROMPT_TEMPLATE = """Klassifiziere folgende Produkte und antworte mit einem JSON-Array:
+USER_PROMPT_TEMPLATE = """Klassifiziere folgende Produkte in Conrad 7-stellige EFEU-Kategorien:
 
 {products}
-
-Antworte mit genau diesem Format (JSON-Array, ein Objekt pro Produkt):
-[
-  {{
-    "row": <Zeilennummer>,
-    "name": "<Produktname>",
-    "category_id": "<7-stellige-ID oder null>",
-    "category_name": "<Kategoriename auf Deutsch>",
-    "confidence": "high|medium|low"
-  }}
-]
 """
 
+RESPONSE_SCHEMA = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "row": {"type": "INTEGER"},
+            "name": {"type": "STRING"},
+            "category_id": {"type": "STRING", "nullable": True},
+            "category_name": {"type": "STRING", "nullable": True},
+            "confidence": {
+                "type": "STRING",
+                "enum": ["high", "medium", "low"],
+            },
+        },
+        "required": ["row", "confidence"],
+    },
+}
 
-# ---------------------------------------------------------------------------
-# API client
-# ---------------------------------------------------------------------------
+
+def _call_gemini_generate(
+    prompt_text: str,
+    api_key: str,
+    requested_model: str,
+) -> list[dict]:
+    """Execute the HTTPS POST request with model fallback and 429 retry."""
+    clean_key = api_key.strip()
+    primary = normalize_model_name(requested_model)
+    preferred = _WORKING_MODEL_CACHE.get(primary, primary)
+
+    candidate_models = [preferred] + [m for m in FALLBACK_MODELS if m != preferred]
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": SYSTEM_PROMPT}],
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt_text}],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA,
+        },
+    }
+    body = json.dumps(payload).encode("utf-8")
+    ssl_ctx = _build_ssl_context()
+    last_err = ""
+
+    for model_id in candidate_models:
+        url = GEMINI_API_URL.format(model=model_id)
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": clean_key,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=45, context=ssl_ctx) as resp:
+                    raw = resp.read().decode("utf-8")
+                _WORKING_MODEL_CACHE[primary] = model_id
+                _set_last_error("")
+                return _parse_gemini_json(raw)
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                last_err = f"HTTP {e.code} ({model_id}): {err_body}"
+                if e.code == 404:
+                    # Model retired or unavailable; try next fallback model immediately
+                    break
+                if e.code == 429 and attempt == 0:
+                    # Rate-limit hit; brief backoff and retry once
+                    time.sleep(3.0)
+                    continue
+                _set_last_error(last_err)
+                raise RuntimeError(last_err) from e
+            except Exception as e:
+                last_err = f"Verbindungsfehler ({model_id}): {e}"
+                _set_last_error(last_err)
+                raise RuntimeError(last_err) from e
+
+    _set_last_error(last_err or "Kein verfügbares Gemini-Modell gefunden.")
+    raise RuntimeError(_LAST_API_ERROR)
+
+
+def _parse_gemini_json(raw_response: str) -> list[dict]:
+    """Extract and validate the JSON array from Gemini's generateContent payload."""
+    data = json.loads(raw_response)
+    text = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+    )
+    text = re.sub(r"^```[a-zA-Z]*\n?", "", text.strip())
+    text = re.sub(r"\n?```$", "", text.strip())
+
+    parsed = json.loads(text)
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    return parsed if isinstance(parsed, list) else []
+
+
+def classify_products_enriched(
+    items: list[dict],
+    api_key: str,
+    model: str = DEFAULT_MODEL,
+) -> list[dict]:
+    """
+    Batch-classify enriched product dicts:
+      {"row": int, "name": str, "context": str}
+    Injects Top-20 candidate EFEU categories per product from `category_index`.
+    """
+    if not items or not api_key or not api_key.strip():
+        return []
+
+    cat_index = get_default_index()
+    strict_xml = cat_index.is_xml_loaded
+
+    blocks: list[str] = []
+    for item in items:
+        r_num = item["row"]
+        p_name = item["name"]
+        p_ctx = item.get("context", "").strip()
+        search_query = f"{p_name} {p_ctx}".strip()
+
+        candidates = cat_index.retrieve_candidates(search_query, top_k=20)
+        cand_lines = ", ".join(
+            f'{c.category_id}="{c.full_path}"' if strict_xml else f'{c.category_id}="{c.name}"'
+            for c in candidates
+        )
+
+        line = f"- Zeile {r_num}: Name=\"{p_name}\""
+        if p_ctx:
+            line += f" | Zusatzinfo=\"{p_ctx[:180]}\""
+        if cand_lines:
+            tag = "Erlaubte Conrad-XML-Kategorien (NUR hieraus wählen!)" if strict_xml else "Verifizierte Referenz-Kategorien"
+            line += f"\n  {tag}: [{cand_lines}]"
+        blocks.append(line)
+
+    prompt = USER_PROMPT_TEMPLATE.format(products="\n".join(blocks))
+    results = _call_gemini_generate(prompt, api_key=api_key, requested_model=model)
+
+    # Validate returned IDs when strict company XML is active
+    if strict_xml:
+        for res in results:
+            cid = str(res.get("category_id") or "").strip()
+            if cid and cid.isdigit():
+                cid_padded = cid.zfill(7)
+                if cid_padded in cat_index.by_id:
+                    res["category_id"] = cid_padded
+                    res["category_name"] = cat_index.by_id[cid_padded].name
+                else:
+                    # Reject hallucinated IDs outside the shop's XML catalog
+                    res["category_id"] = None
+                    res["confidence"] = "low"
+
+    return results
+
 
 def classify_products(
     products: list[tuple[int, str]],
@@ -150,80 +262,11 @@ def classify_products(
     model: str = DEFAULT_MODEL,
 ) -> list[dict]:
     """
-    Send a batch of products to Gemini and return classification results.
-
-    Parameters
-    ----------
-    products : list of (row_number, product_name)
-    api_key  : Gemini API key
-    model    : model name string
-
-    Returns
-    -------
-    list of dicts with keys: row, name, category_id, category_name, confidence
+    Backwards-compatible batch API expected by UI components.
+    Parameters: products = list of (row_number, product_name).
     """
-    if not products or not api_key or not api_key.strip():
-        return []
-
-    # Build the product listing for the prompt
-    product_lines = "\n".join(
-        f"- Zeile {row}: {name}"
-        for row, name in products
-    )
-    user_prompt = USER_PROMPT_TEMPLATE.format(products=product_lines)
-
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": SYSTEM_PROMPT + "\n\n" + user_prompt}
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-        },
-    }
-
-    url = GEMINI_API_URL.format(model=model, api_key=api_key.strip())
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Gemini API Fehler {e.code}: {e.read().decode()}")
-    except Exception as e:
-        raise RuntimeError(f"Gemini API Verbindungsfehler: {e}")
-
-    # Parse response
-    data = json.loads(raw)
-    text = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-    )
-
-    # Strip markdown code fences if present
-    text = re.sub(r"^```[a-z]*\n?", "", text.strip())
-    text = re.sub(r"\n?```$", "", text.strip())
-
-    try:
-        results = json.loads(text)
-        if isinstance(results, dict):
-            results = [results]
-        return results if isinstance(results, list) else []
-    except json.JSONDecodeError:
-        return []
+    enriched = [{"row": row, "name": name, "context": ""} for row, name in products]
+    return classify_products_enriched(enriched, api_key=api_key, model=model)
 
 
 def classify_single(
@@ -231,23 +274,25 @@ def classify_single(
     product_name: str,
     api_key: str,
     model: str = DEFAULT_MODEL,
+    extra_context: str = "",
 ) -> tuple[str | None, str | None]:
     """
     Classify a single product. Returns (category_id, category_name).
-    Returns (None, None) if confidence is low or API fails.
+    Logs errors via `get_last_error()` instead of failing invisibly.
     """
-    try:
-        results = classify_products([(row_num, product_name)], api_key, model)
-        if results:
-            r = results[0]
-            cid = r.get("category_id")
-            cname = r.get("category_name")
-            confidence = r.get("confidence", "medium")
-            if confidence == "low" or not cid:
-                return None, None
-            # Ensure 7-digit format
-            if cid and str(cid).isdigit():
-                return str(cid).zfill(7), cname
-    except Exception:
-        pass
+    results = classify_products_enriched(
+        [{"row": row_num, "name": product_name, "context": extra_context}],
+        api_key=api_key,
+        model=model,
+    )
+    if results:
+        r = results[0]
+        cid = r.get("category_id")
+        cname = r.get("category_name")
+        confidence = r.get("confidence", "medium")
+        if confidence == "low" or not cid:
+            return None, None
+        cid_clean = str(cid).strip()
+        if cid_clean.isdigit() and 5 <= len(cid_clean) <= 7:
+            return cid_clean.zfill(7), cname
     return None, None

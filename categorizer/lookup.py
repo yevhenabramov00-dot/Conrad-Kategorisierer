@@ -1,21 +1,25 @@
-
 """
 categorizer/lookup.py
 ---------------------
-Conrad.de product search and category matching logic.
+Local cache, high-precision domain keyword rules, and optional Gemini fallback.
 Pure business logic – no UI dependencies.
 """
 
-import re
+from __future__ import annotations
+
 import json
-import time
 import random
-import urllib.request
+import re
+import ssl
+import time
 import urllib.parse
+import urllib.request
+
+from categorizer import settings as app_settings
 
 MANUAL_FALLBACK_TEXT = "Manuell pflegen"
 
-# Domain keyword matching rules for high-confidence fallback
+# Domain keyword matching rules for instant, deterministic high-confidence matches
 KEYWORD_RULES = [
     # ── Handwerkzeuge & Werkstatt (KS Tools) ───────────────
     (r"\b(auftragstasche|werkstatt-auftragstasche)\b", "2700480", "Werkstatt-Auftragstaschen"),
@@ -46,7 +50,7 @@ KEYWORD_RULES = [
     (r"\b(cob-taschenlampe|taschenlampe)\b", "0312040", "Arbeitsleuchten & Taschenlampen"),
     (r"\b(feuerzeug)\b", "3300200", "Feuerzeuge"),
 
-    # ── Smartphones & Zubehör (Schutzglas & Hüllen IMMER vor Smartphone!) ──
+    # ── Smartphones & Zubehör (Zubehör IMMER vor Smartphone!) ──
     (r"\b(schutzglas|panzerglas|clear protect|displayschutz|kameraschutz|cam protect)\b", "1806235", "Displayschutzglas"),
     (r"\b(handytasche|handyhülle|smartphone-hülle|booklet|cover|case\b|daily protect|extreme protect|slim protect|fantastic feel)\b", "1807030", "Handytaschen & Schutzhüllen"),
     (r"\b(magnetkabel|ladekabel.*case|nomad case)\b", "0410105", "Ladekabel & Magnetkabel"),
@@ -54,7 +58,7 @@ KEYWORD_RULES = [
     (r"\b(seniorenhandy|großtastenhandy|amplibase)\b", "1801050", "Senioren-Mobiltelefone"),
     (r"\b(iphone|galaxy\s+s2[0-9]|smartphone)\b", "1801015", "Smartphones"),
 
-    # ── Festnetz & Telekommunikation (Spezifisch vor Allgemein!) ──
+    # ── Festnetz & Telekommunikation ───────────────────────
     (r"\b(schnurgebundenes festnetztelefon|schnurtelefon|schnurgebunden)\b", "1002014", "Schnurgebundene Festnetztelefone"),
     (r"\b(festnetztelefon|seniorentelefon|xtra 4g|xtra 2355)\b", "1018010", "Senioren- & 4G-Telefone"),
 
@@ -77,7 +81,7 @@ KEYWORD_RULES = [
     (r"\b(slush|ice cream maker|eismaschine)\b", "0601171", "Eismaschinen"),
     (r"\b(induktionskochplatte|einzelkochplatte)\b", "0601148", "Induktionskochplatten"),
 
-    # ── Körperpflege & Gesundheit (Braun, Oral-B, Philips) ──
+    # ── Körperpflege & Gesundheit ──────────────────────────
     (r"\b(zahnbürste|oral-b|sonicare|schallzahnbürste)\b", "0605046", "Elektrische Zahnbürsten"),
     (r"\b(bodygroomer|haarschneider|barttrimmer|rasierer)\b", "0605042", "Rasierer & Haarschneider"),
     (r"\b(glätteisen|haarglätter)\b", "0605053", "Haarglätter"),
@@ -86,26 +90,33 @@ KEYWORD_RULES = [
     (r"\b(massagepistole|massagegerät)\b", "0601116", "Massagegeräte"),
     (r"\b(inhalator|vernebler)\b", "0601117", "Inhalatoren"),
 
-    # ── Uhren & Wecker (Eurotime) ──────────────────────────
+    # ── Uhren & Wecker ─────────────────────────────────────
     (r"\b(wecker|radiowecker|wake up)\b", "0819010", "Wecker & Radiowecker"),
     (r"\b(funkwanduhr|wanduhr)\b", "0819016", "Wanduhren & Funkuhren"),
 
-    # ── Bastelbedarf & Plotter (Siser) ─────────────────────
+    # ── Bastelbedarf & Plotter ─────────────────────────────
     (r"\b(schneideplotter|plotter\b)\b", "0405004", "Schneideplotter"),
     (r"\b(plotterfolie|bügelfolie|textiltransfer|crafty pocket|easyweed)\b", "1209024", "Plotterfolien & Textiltransfer"),
     (r"\b(cutting mat|schneidematte)\b", "2801160", "Schneidematten"),
     (r"\b(sublimation marker|sublimationsstift)\b", "0402051", "Sublimationsstifte"),
 
-    # ── PC Hardware & Gaming (Thermaltake) ─────────────────
-    (r"\b(pc-gehäuse|midi-tower|tg argb)\b", "0414010", "PC-Gehäuse"),
-    (r"\b(aio.*kühler|wasserkühlung|wasserkühler)\b", "0415153", "PC-Wasserkühlung"),
-    (r"\b(gaming monitor|oled.*monitor)\b", "0413017", "Gaming Monitore"),
-    (r"\b(racing wheel|pedals damper)\b", "0409020", "Gaming-Lenkräder & Pedale"),
+    # ── PC Hardware & Gaming (Zubehör/Kühlung/Netzteil vor PC-Gehäuse!) ──
+    (r"\b(riser\s*cable|riser-kabel|pcie\s*4\.0\s*riser|pcie\s*5\.0\s*riser)\b", "0414015", "PC-Gehäuse-Zubehör & Riser-Kabel"),
+    (r"\b(aio.*kühler|wasserkühlung|wasserkühler|liquid\s*cooler|th\d{3}\s+v\d|floeriing|toughliquid)\b", "0415153", "PC-Wasserkühlung"),
+    (r"\b(gehäuselüfter|pc-lüfter|ct120|ct140|swafan|toughfan|riing\s+(?:quad|trio|plus))\b", "0415151", "PC-Gehäuselüfter"),
+    (r"\b(cpu-kühler|cpu\s+cooler|astria\s+\d+|toughair)\b", "0415150", "CPU-Kühler"),
+    (r"\b(wärmeleitpaste|thermal\s+grease|tg-\d+)\b", "0415154", "Wärmeleitpaste"),
+    (r"\b(pc-netzteil|atx\s*3\.\d.*netzteil|toughpower|smart\s+bx\d|power\s+supply)\b", "0414020", "PC-Netzteile"),
+    (r"\b(ddr4|ddr5|arbeitsspeicher|toughram)\b", "0412050", "PC-Arbeitsspeicher (RAM)"),
+    (r"\b(pc-gehäuse|midi-tower|big-tower|mini-tower|micro-atx.*chassis|tg\s+argb|the\s+tower\s+\d{3}|ceres\s+\d{3}|divider\s+\d{3}|view\s+\d{3})\b", "0414010", "PC-Gehäuse"),
+    (r"\b(gaming\s*monitor|oled.*monitor|qhd.*monitor)\b", "0413017", "Gaming Monitore"),
+    (r"\b(racing\s*wheel|pedals?\s*damper|direct\s*drive\s*wheel|g6\s*direct\s*drive|sim\s*racing)\b", "0409020", "Gaming-Lenkräder & Pedale"),
+    (r"\b(gaming-tisch|gaming\s+desk|toughdesk)\b", "0409055", "Gaming-Tische"),
 ]
 
 
 def conrad_search(query: str) -> list[dict]:
-    """Query Conrad.de and return a list of matching categories."""
+    """Best-effort Conrad.de HTTP query (kept for backwards compatibility)."""
     if not query or not query.strip():
         return []
     clean_q = query.strip()
@@ -117,16 +128,20 @@ def conrad_search(query: str) -> list[dict]:
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
+            "Chrome/128.0.0.0 Safari/537.36"
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
     }
-    # Rate limit: polite delay to prevent aggressive bot triggering
-    time.sleep(random.uniform(1.2, 2.5))
+    time.sleep(random.uniform(0.8, 1.5))
     try:
+        try:
+            import truststore  # type: ignore[import-not-found]
+            ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except Exception:
+            ctx = ssl.create_default_context()
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=8) as response:
+        with urllib.request.urlopen(req, timeout=6, context=ctx) as response:
             html = response.read().decode("utf-8", errors="ignore")
     except Exception:
         return []
@@ -153,28 +168,15 @@ def conrad_search(query: str) -> list[dict]:
                                 and ag_name_idx < len(data)
                                 else str(ag_name_idx or "")
                             )
-                            if isinstance(category_id, (str, int)) and str(
-                                category_id
-                            ).isdigit():
+                            if isinstance(category_id, (str, int)) and str(category_id).isdigit():
                                 cat_id_str = str(category_id).zfill(7)
-                                results.append(
-                                    {
-                                        "category_id": cat_id_str,
-                                        "category_name": str(category_name),
-                                        "url": f"https://www.conrad.de/de/o/-{cat_id_str}.html",
-                                    }
-                                )
+                                results.append({
+                                    "category_id": cat_id_str,
+                                    "category_name": str(category_name),
+                                    "url": f"https://www.conrad.de/de/o/-{cat_id_str}.html",
+                                })
             except Exception:
                 pass
-        cat_matches = re.findall(r"/de/o/([a-zA-Z0-9\-]+)-(\d{7})\.html", s)
-        for slug, cid in cat_matches:
-            results.append(
-                {
-                    "category_id": cid,
-                    "category_name": slug.replace("-", " ").title(),
-                    "url": f"https://www.conrad.de/de/o/{slug}-{cid}.html",
-                }
-            )
 
     seen: set[str] = set()
     deduped: list[dict] = []
@@ -186,25 +188,14 @@ def conrad_search(query: str) -> list[dict]:
     return deduped
 
 
-def match_product(
+def match_local_only(
     name: str,
-    brand_ref: str = "",
-    ean: str = "",
+    extra_context: str = "",
     cache: dict | None = None,
-    gemini_api_key: str = "",
 ) -> tuple[str | None, str | None, str]:
     """
-    Attempt to find a Conrad category for a product purely by product name.
-
-    Pipeline (in order):
-      1. Local name cache
-      2. Domain keyword rules
-      3. Conrad.de urllib search (best-effort, may be blocked)
-      4. Gemini AI classification (if api_key is provided)
-
+    Fast local-only matching (cache + deterministic regex rules).
     Returns (category_id, category_name, url).
-    category_id is None when no match was found → "Manuell pflegen".
-    Leading zeros are preserved via zfill(7).
     """
     if cache is None:
         cache = {}
@@ -213,45 +204,58 @@ def match_product(
     if not clean_name:
         return None, None, "https://www.conrad.de"
 
-    # 1. Local cache (keyed strictly by product name)
     if clean_name in cache:
         cid = cache[clean_name]
-        return (
-            cid,
-            "Lokaler Cache",
-            f"https://www.conrad.de/de/o/-{cid}.html",
-        )
+        return cid, "Lokaler Cache", f"https://www.conrad.de/de/o/-{cid}.html"
 
-    # 2. Domain keyword matching rules
-    lower_name = clean_name.lower()
+    combined_text = f"{clean_name} {extra_context}".lower()
     for pattern, cid, cname in KEYWORD_RULES:
-        if re.search(pattern, lower_name):
+        if re.search(pattern, combined_text):
             cid_str = cid.zfill(7)
             cache[clean_name] = cid_str
             return cid_str, cname, f"https://www.conrad.de/de/o/-{cid_str}.html"
 
-    # 3. Conrad.de urllib search (may return empty if site blocks request)
-    clean_title = re.sub(r'[,/()"\']', " ", clean_name)
-    words = [w for w in clean_title.split() if len(w) > 2][:4]
-    q_title = " ".join(words)
-    if q_title:
-        cands = conrad_search(q_title)
-        if cands:
-            cid = cands[0]["category_id"].zfill(7)
-            cache[clean_name] = cid
-            return cid, cands[0]["category_name"], cands[0]["url"]
+    return None, None, ""
 
-    # 4. Gemini AI fallback (only when API key is configured)
-    if gemini_api_key:
-        try:
-            from categorizer.gemini_classifier import classify_single
-            cid, cname = classify_single(0, clean_name, gemini_api_key)
-            if cid:
-                cid_str = cid.zfill(7)
-                cache[clean_name] = cid_str
-                return cid_str, f"🤖 {cname}", f"https://www.conrad.de/de/o/-{cid_str}.html"
-        except Exception:
-            pass
+
+def match_product(
+    name: str,
+    brand_ref: str = "",
+    ean: str = "",
+    cache: dict | None = None,
+    gemini_api_key: str = "",
+    extra_context: str = "",
+) -> tuple[str | None, str | None, str]:
+    """
+    Find a Conrad 7-digit EFEU category for a single product.
+    1. Local cache & deterministic keyword rules
+    2. Gemini AI classification (when gemini_api_key is provided)
+    """
+    if cache is None:
+        cache = {}
+
+    clean_name = name.strip() if name else ""
+    if not clean_name:
+        return None, None, "https://www.conrad.de"
+
+    cid, cname, url = match_local_only(clean_name, extra_context=extra_context, cache=cache)
+    if cid:
+        return cid, cname, url
+
+    if gemini_api_key and gemini_api_key.strip():
+        from categorizer.gemini_classifier import classify_single
+        model_name = app_settings.get("gemini_model", app_settings.ACTIVE_DEFAULT_MODEL)
+        ai_cid, ai_cname = classify_single(
+            0,
+            clean_name,
+            gemini_api_key,
+            model=model_name,
+            extra_context=extra_context,
+        )
+        if ai_cid:
+            cid_str = ai_cid.zfill(7)
+            cache[clean_name] = cid_str
+            return cid_str, f"🤖 {ai_cname}", f"https://www.conrad.de/de/o/-{cid_str}.html"
 
     fallback_url = "https://www.conrad.de/de/search.html?search=" + urllib.parse.quote(
         clean_name
